@@ -1,9 +1,13 @@
 import { hex, MAX_ADDRESS, orderedText, requireEvidence } from '../common/contracts.js';
 import { MappingEpochs } from '../capture/epochs.js';
 import { readCapture } from '../capture/protocol.js';
+import { OperationIndex, validateOperations } from './operations.js';
 
 const MAX_PHASE_SYMBOLS = 4096;
 const MAX_CAPTURE_SYMBOLS = 8192;
+const MAX_PHASE_OPERATIONS = 4096;
+const MAX_CONTRIBUTION_ROWS = 4096;
+const MAX_UNASSIGNED_ROWS = 4096;
 
 function linkAddress(image, mapping, lookup, pageSize) {
   const page = BigInt(pageSize);
@@ -72,6 +76,125 @@ function breakdown(map) {
   return [...map.values()].sort((a, b) => orderedText(a.reason, b.reason));
 }
 
+class OperationReview {
+  #index;
+  #validRanges;
+  #confirmed = new Map();
+  #unassigned = new Map();
+  #unassignedWeight = 0;
+  #distinctOperations = 0;
+  #contributionRows = 0;
+  #unassignedRows = 0;
+
+  constructor(index, validRanges) {
+    this.#index = index;
+    this.#validRanges = validRanges;
+  }
+
+  #isConfirmed(image, range) {
+    return this.#validRanges.has(`${image}/${hex(range.start)}:${hex(range.end)}`);
+  }
+
+  #operation(operation) {
+    let entry = this.#confirmed.get(operation);
+    if (entry) return entry;
+    requireEvidence(this.#distinctOperations < MAX_PHASE_OPERATIONS, 'INPUT_LIMIT',
+      'phase exceeds the distinct confirmed-operation limit');
+    entry = {
+      operation,
+      confirmedWeight: 0,
+      contributions: new Map(),
+    };
+    this.#confirmed.set(operation, entry);
+    this.#distinctOperations += 1;
+    return entry;
+  }
+
+  #addContribution(entry, leaf, range, weight, event) {
+    const key = `${leaf.image}/${range.start.toString()}:${range.end.toString()}`;
+    let row = entry.contributions.get(key);
+    if (!row) {
+      requireEvidence(this.#contributionRows < MAX_CONTRIBUTION_ROWS, 'INPUT_LIMIT',
+        'phase exceeds the confirmed operation contribution limit');
+      row = {
+        image: leaf.image,
+        rangeStart: hex(range.start),
+        rangeEnd: hex(range.end),
+        function: leaf.symbol,
+        symbolStart: leaf.symbolStart,
+        symbolEnd: leaf.symbolEnd,
+        weight: 0,
+        example: { seq: event.seq, pc: leaf.pc, virtual: leaf.virtual },
+      };
+      entry.contributions.set(key, row);
+      this.#contributionRows += 1;
+    }
+    row.weight += weight;
+  }
+
+  #addUnassigned(leaf, weight, event) {
+    this.#unassignedWeight += weight;
+    const key = `${leaf.image}/${leaf.symbolStart}`;
+    let row = this.#unassigned.get(key);
+    if (!row) {
+      requireEvidence(this.#unassignedRows < MAX_UNASSIGNED_ROWS, 'INPUT_LIMIT',
+        'phase exceeds the unassigned operation function limit');
+      row = {
+        image: leaf.image,
+        function: leaf.symbol,
+        symbolStart: leaf.symbolStart,
+        symbolEnd: leaf.symbolEnd,
+        weight: 0,
+        example: { seq: event.seq, pc: leaf.pc, virtual: leaf.virtual },
+      };
+      this.#unassigned.set(key, row);
+      this.#unassignedRows += 1;
+    }
+    row.weight += weight;
+  }
+
+  // A resolved sample is counted exactly once: a validated confirmed range
+  // credits its operation; every other resolved address (including hits on
+  // ranges that could not be validated against an ELF) stays in the shared
+  // unassigned pool and is never charged wholesale to a single operation.
+  addResolvedSample(leaf, weight, event) {
+    if (this.#index === null) return;
+    const range = this.#index.lookup(leaf.image, BigInt(leaf.virtual));
+    if (!range || !this.#isConfirmed(leaf.image, range)) {
+      this.#addUnassigned(leaf, weight, event);
+      return;
+    }
+    const entry = this.#operation(range.operation);
+    entry.confirmedWeight += weight;
+    this.#addContribution(entry, leaf, range, weight, event);
+  }
+
+  summarize(observed, lost, resolved, scope) {
+    if (this.#index === null) return null;
+    const unresolved = observed - resolved;
+    const unknownWeight = this.#unassignedWeight + unresolved + lost;
+    const operations = [...this.#confirmed.values()]
+      .map(entry => ({
+        operation: entry.operation,
+        confirmedWeight: entry.confirmedWeight,
+        maximumWeight: entry.confirmedWeight + unknownWeight,
+        contributions: [...entry.contributions.values()].sort((a, b) =>
+          b.weight - a.weight || orderedText(a.image, b.image) || orderedText(a.rangeStart, b.rangeStart)),
+      }))
+      .sort((a, b) => b.confirmedWeight - a.confirmedWeight || orderedText(a.operation, b.operation));
+    const scopeByName = new Map(scope.map(item => [item.operation, item.definitionScope]));
+    for (const item of operations) item.definitionScope = scopeByName.get(item.operation) ?? [];
+    return {
+      confirmedWeight: operations.reduce((total, item) => total + item.confirmedWeight, 0),
+      unassignedWeight: this.#unassignedWeight,
+      unknownWeight,
+      operations,
+      unassigned: [...this.#unassigned.values()].sort((a, b) =>
+        b.weight - a.weight || orderedText(a.function, b.function) || orderedText(a.image, b.image)),
+    };
+  }
+}
+
 class PhaseEvidence {
   #observed = 0;
   #lost = 0;
@@ -82,6 +205,13 @@ class PhaseEvidence {
   #leafReasons = new Map();
   #callerReasons = new Map();
   #symbols = new Map();
+  #operationReview;
+
+  constructor(operationIndex, validRanges) {
+    this.#operationReview = operationIndex === null
+      ? null
+      : new OperationReview(operationIndex, validRanges);
+  }
 
   addGap(event) {
     this.#lost += event.lostSamples;
@@ -104,6 +234,7 @@ class PhaseEvidence {
       return 0;
     }
     this.#resolved += weight;
+    this.#operationReview?.addResolvedSample(leaf, weight, event);
     const identity = `${leaf.image}/${leaf.symbolStart}`;
     const known = this.#symbols.get(identity);
     if (known) {
@@ -122,7 +253,7 @@ class PhaseEvidence {
     return 1;
   }
 
-  summarize() {
+  summarize(scope) {
     return {
       observed: this.#observed,
       lost: this.#lost,
@@ -134,17 +265,47 @@ class PhaseEvidence {
       partialCallers: breakdown(this.#callerReasons),
       leaves: [...this.#symbols.values()].sort((a, b) => b.weight - a.weight ||
         orderedText(a.name, b.name) || orderedText(a.image, b.image) || orderedText(a.start, b.start)),
+      operationReview: this.#operationReview === null
+        ? null
+        : this.#operationReview.summarize(this.#observed, this.#lost, this.#resolved, scope),
     };
   }
 }
 
-export async function attributeCapture(bytes, images) {
+export async function attributeCapture(bytes, images, operationsCatalog = null) {
   const { header, events } = readCapture(bytes);
+  const operationIndex = operationsCatalog === null ? null : new OperationIndex(operationsCatalog);
+  // First pass: drive mapping epochs and resolve every frame so the image
+  // availability index is complete and catalog ranges can be validated against
+  // the actual ELFs before any sample is credited to an operation.
+  const scoutEpochs = new MappingEpochs();
+  const scoutEvents = [];
+  for (const event of events) {
+    scoutEpochs.accept(event);
+    if (event.kind === 'sample') await resolveFrames(event.frames, header, scoutEpochs, images);
+    scoutEvents.push(event);
+  }
+  const sources = images.evidence();
+  let operationValidation = null;
+  let operationScope = [];
+  let validRanges = new Set();
+  if (operationIndex !== null) {
+    operationValidation = await validateOperations(operationIndex, images, sources);
+    operationScope = operationIndex.scope(sources.map(source => source.digest));
+    for (const imageValidation of operationValidation) {
+      for (const range of imageValidation.ranges) {
+        if (range.status === 'valid') {
+          validRanges.add(`${imageValidation.image}/${range.start}:${range.end}`);
+        }
+      }
+    }
+  }
   const epochs = new MappingEpochs();
-  const phases = new Map(header.phases.map(phase => [phase.id, new PhaseEvidence()]));
+  const phases = new Map(header.phases.map(phase =>
+    [phase.id, new PhaseEvidence(operationIndex, validRanges)]));
   let distinct = 0;
   let seal = null;
-  for (const event of events) {
+  for (const event of scoutEvents) {
     epochs.accept(event);
     if (event.kind === 'sample') {
       const frames = await resolveFrames(event.frames, header, epochs, images);
@@ -160,10 +321,14 @@ export async function attributeCapture(bytes, images) {
   return {
     header,
     seal,
-    sources: images.evidence(),
+    sources,
+    operations: operationsCatalog === null ? null : {
+      catalogId: operationsCatalog.id,
+      validation: operationValidation,
+    },
     phases: header.phases.map(phase => ({
       ...phase,
-      ...phases.get(phase.id).summarize(),
+      ...phases.get(phase.id).summarize(operationScope),
     })),
   };
 }

@@ -7,6 +7,7 @@ import {
 import { CAPTURE_LIMIT } from '../capture/protocol.js';
 import { ImageCatalog } from '../images/catalog.js';
 import { attributeCapture } from '../resolve/attribution.js';
+import { OPERATIONS_LIMIT, readOperationsCatalog } from '../resolve/operations.js';
 import { traceWindow } from '../resolve/trace.js';
 import { compareReleases } from '../review/compare.js';
 import { POLICY_LIMIT, qualify, readPolicy } from '../review/qualification.js';
@@ -18,6 +19,7 @@ export const MAX_REVISIONS = 1000;
 const layout = {
   capture: [CAPTURE_LIMIT, 'raw capture'],
   policy: [POLICY_LIMIT, 'review policy'],
+  operations: [OPERATIONS_LIMIT, 'operations catalog'],
   result: [RESULT_LIMIT, 'attribution and review'],
 };
 
@@ -31,20 +33,22 @@ function decodeJson(bytes, label) {
 
 function checkReceipt(bytes, caseId, revision, parent) {
   const receipt = fields(decodeJson(bytes, 'case receipt'),
-    ['schema', 'caseId', 'revision', 'parent', 'run', 'release', 'capture', 'policy', 'result'], 'case receipt');
+    ['schema', 'caseId', 'revision', 'parent', 'run', 'release', 'capture', 'policy', 'operations', 'result'],
+    'case receipt');
   requireEvidence(receipt.schema === 1 && receipt.caseId === caseId &&
     receipt.revision === revision && receipt.parent === parent &&
     bytes.equals(jsonBytes(receipt)), 'EVIDENCE_INTEGRITY',
   `receipt ${caseId}/${revision} disagrees with its place in history`);
   identifier(receipt.run, 'receipt run');
   identifier(receipt.release, 'receipt release');
-  for (const type of Object.keys(layout)) digestId(receipt[type], `receipt ${type}`);
+  for (const type of ['capture', 'policy', 'result']) digestId(receipt[type], `receipt ${type}`);
+  if (receipt.operations !== null) digestId(receipt.operations, 'receipt operations');
   return { ...receipt, digest: sha256(bytes) };
 }
 
 function equivalent(receipt, candidate) {
   return receipt.capture === candidate.capture && receipt.policy === candidate.policy &&
-    receipt.result === candidate.result;
+    receipt.operations === candidate.operations && receipt.result === candidate.result;
 }
 
 export function reviewSummary(record, report) {
@@ -55,6 +59,7 @@ export function reviewSummary(record, report) {
     run: record.run,
     release: record.release,
     outcome: report.qualification.outcome,
+    operationsOutcome: operationsOutcome(report),
     sources: report.sources,
     phases: report.qualification.phases.map(phase => ({
       id: phase.id,
@@ -67,8 +72,18 @@ export function reviewSummary(record, report) {
       completeStacks: phase.completeStacks,
       rates: phase.rates,
       watch: phase.watch,
+      operationAssessment: phase.operationAssessment,
     })),
   };
+}
+
+function operationsOutcome(report) {
+  const sections = report.qualification.phases
+    .map(phase => phase.operationReview)
+    .filter(Boolean);
+  if (!sections.length) return null;
+  return sections.every(section => section.operations.length === 0) ? 'no-confirmed-operations'
+    : 'reviewed';
 }
 
 export class CaseVault {
@@ -93,14 +108,16 @@ export class CaseVault {
     return join(this.#root, 'objects', type);
   }
 
-  async #analysis(captureBytes, policyBytes, pins = null) {
+  async #analysis(captureBytes, policyBytes, operationsCatalog = null, pins = null) {
     const policy = readPolicy(policyBytes);
-    const attribution = await attributeCapture(captureBytes, this.#catalog.view(pins));
+    const attribution = await attributeCapture(
+      captureBytes, this.#catalog.view(pins), operationsCatalog);
     return {
       schema: 1,
       header: attribution.header,
       seal: attribution.seal,
       sources: attribution.sources,
+      operations: attribution.operations,
       policyDigest: sha256(policyBytes),
       qualification: qualify(attribution, policy),
     };
@@ -166,14 +183,20 @@ export class CaseVault {
     return report;
   }
 
-  async commit(caseId, expectedRevision, capturePath, policyPath) {
+  async commit(caseId, expectedRevision, capturePath, policyPath, operationsPath = null) {
     integer(expectedRevision, 'expected revision', 0, MAX_REVISIONS);
     const directory = this.#case(caseId);
     const [captureBytes, policyBytes] = await Promise.all([
       boundedRead(capturePath, CAPTURE_LIMIT, 'raw capture'),
       boundedRead(policyPath, POLICY_LIMIT, 'review policy'),
     ]);
-    const report = await this.#analysis(captureBytes, policyBytes);
+    const operationsBytes = operationsPath === null
+      ? null
+      : await boundedRead(operationsPath, OPERATIONS_LIMIT, 'operations catalog');
+    const operationsCatalog = operationsBytes === null
+      ? null
+      : readOperationsCatalog(operationsBytes);
+    const report = await this.#analysis(captureBytes, policyBytes, operationsCatalog);
     const resultBytes = jsonBytes(report);
     const candidate = {
       schema: 1,
@@ -182,6 +205,7 @@ export class CaseVault {
       release: report.header.release,
       capture: sha256(captureBytes),
       policy: sha256(policyBytes),
+      operations: operationsBytes === null ? null : sha256(operationsBytes),
       result: sha256(resultBytes),
     };
     const records = await this.history(caseId);
@@ -199,6 +223,7 @@ export class CaseVault {
     requireEvidence(records.length < MAX_REVISIONS, 'INPUT_LIMIT', 'case already has the maximum revisions');
     await this.#put('capture', captureBytes);
     await this.#put('policy', policyBytes);
+    if (operationsBytes !== null) await this.#put('operations', operationsBytes);
     await this.#put('result', resultBytes);
     const revision = expectedRevision + 1;
     const parent = latest?.digest ?? null;
@@ -225,7 +250,13 @@ export class CaseVault {
       this.#get('capture', receipt.capture),
       this.#get('policy', receipt.policy),
     ]);
-    const replayed = await this.#analysis(captureBytes, policyBytes, report.sources);
+    const operationsBytes = receipt.operations === null
+      ? null
+      : await this.#get('operations', receipt.operations);
+    const operationsCatalog = operationsBytes === null
+      ? null
+      : readOperationsCatalog(operationsBytes);
+    const replayed = await this.#analysis(captureBytes, policyBytes, operationsCatalog, report.sources);
     requireEvidence(sha256(jsonBytes(replayed)) === receipt.result, 'EVIDENCE_INTEGRITY',
       'recomputed evidence differs from the recorded review');
     return { replayed: true, ...reviewSummary(receipt, replayed) };

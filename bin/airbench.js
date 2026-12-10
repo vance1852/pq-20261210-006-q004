@@ -5,7 +5,7 @@ const usage = `Airbench ground-rig evidence review
 
 Usage:
   node bin/airbench.js --vault DIRECTORY register ELF
-  node bin/airbench.js --vault DIRECTORY commit CASE EXPECTED_REVISION CAPTURE POLICY
+  node bin/airbench.js --vault DIRECTORY commit CASE EXPECTED_REVISION CAPTURE POLICY [OPERATIONS]
   node bin/airbench.js --vault DIRECTORY history CASE
   node bin/airbench.js --vault DIRECTORY show CASE [REVISION]
   node bin/airbench.js --vault DIRECTORY inspect CASE [REVISION]
@@ -15,6 +15,7 @@ Usage:
 
 Revision 0 is the expected revision for a new case. A comparison uses two explicit revisions.
 Show returns phase decisions. Inspect returns the full attribution evidence.
+The optional OPERATIONS catalog maps confirmed address ranges to logical operations.
 `;
 
 function revision(value, optional = false, zeroAllowed = false) {
@@ -27,7 +28,7 @@ function revision(value, optional = false, zeroAllowed = false) {
 
 const counts = new Map([
   ['register', [1, 1]],
-  ['commit', [4, 4]],
+  ['commit', [4, 5]],
   ['history', [1, 1]],
   ['show', [1, 2]],
   ['inspect', [1, 2]],
@@ -45,12 +46,12 @@ function readCommand(args) {
 }
 
 async function run(args) {
-  const { vault, command, values: [first, second, third, fourth] } = readCommand(args);
+  const { vault, command, values: [first, second, third, fourth, fifth] } = readCommand(args);
   switch (command) {
     case 'register':
       return vault.register(first);
     case 'commit':
-      return vault.commit(first, revision(second, false, true), third, fourth);
+      return vault.commit(first, revision(second, false, true), third, fourth, fifth);
     case 'history':
       return { caseId: first, records: await vault.history(first) };
     case 'show': {

@@ -48,10 +48,146 @@ function compareWatch(base, candidate, baseTotal, candidateTotal) {
   };
 }
 
+function assessmentMaps(phase) {
+  const reviewed = new Map((phase.operationReview?.operations ?? [])
+    .map(item => [item.operation, item]));
+  const assessed = new Map((phase.operationAssessment ?? [])
+    .map(item => [item.operation, item]));
+  return { reviewed, assessed };
+}
+
+function operationSide(assessed, reviewed) {
+  const entry = assessed.get(reviewed.operation);
+  return {
+    confirmedWeight: reviewed.confirmedWeight,
+    maximumWeight: reviewed.maximumWeight,
+    minimumShareBp: entry?.minimumShareBp ?? null,
+    maximumShareBp: entry?.maximumShareBp ?? null,
+    definitionScope: reviewed.definitionScope,
+    contributions: reviewed.contributions,
+  };
+}
+
+function missingSide(phase, operation, reviewPresent) {
+  const assessed = phase.operationAssessment.find(item => item.operation === operation);
+  if (!reviewPresent) {
+    return {
+      confirmedWeight: null,
+      maximumWeight: null,
+      minimumShareBp: null,
+      maximumShareBp: null,
+      definitionScope: [],
+      contributions: [],
+      reason: 'no-operations-evidence',
+    };
+  }
+  return {
+    confirmedWeight: 0,
+    maximumWeight: assessed?.maximumWeight ?? null,
+    minimumShareBp: assessed?.minimumShareBp ?? null,
+    maximumShareBp: assessed?.maximumShareBp ?? null,
+    definitionScope: [],
+    contributions: [],
+    reason: 'operation-undefined-in-catalog',
+  };
+}
+function compareOneOperation(operation, basePhase, candidatePhase, baseMaps, candidateMaps,
+  baseTotal, candidateTotal) {
+  const baseContract = baseMaps.assessed.get(operation);
+  const candidateContract = candidateMaps.assessed.get(operation);
+  const baseReview = baseMaps.reviewed.get(operation);
+  const candidateReview = candidateMaps.reviewed.get(operation);
+  const record = { operation };
+  if (baseContract?.maxIncreaseBp !== candidateContract?.maxIncreaseBp) {
+    requireEvidence(baseContract === undefined || candidateContract === undefined,
+      'EVIDENCE_INTEGRITY', `operation budget disagrees within comparable phase ${basePhase.id}`);
+  }
+  record.maxIncreaseBp = baseContract?.maxIncreaseBp ?? candidateContract?.maxIncreaseBp ?? null;
+  const baseline = baseReview
+    ? operationSide(baseMaps.assessed, baseReview)
+    : missingSide(basePhase, operation, basePhase.operationReview != null);
+  const candidate = candidateReview
+    ? operationSide(candidateMaps.assessed, candidateReview)
+    : missingSide(candidatePhase, operation, candidatePhase.operationReview != null);
+  record.baseline = baseline;
+  record.candidate = candidate;
+  if (baseline.confirmedWeight === null || candidate.confirmedWeight === null) {
+    record.outcome = 'inconclusive';
+    record.reason = baseline.reason ?? candidate.reason;
+    return record;
+  }
+  if (baseline.reason === 'operation-undefined-in-catalog' ||
+    candidate.reason === 'operation-undefined-in-catalog') {
+    record.outcome = 'inconclusive';
+    record.reason = 'operation-undefined-in-catalog';
+    return record;
+  }
+  if (!baseline.contributions.length && !candidate.contributions.length) {
+    record.outcome = 'inconclusive';
+    record.reason = 'operation-unobserved-in-both-runs';
+    return record;
+  }
+  const baseWeight = BigInt(baseTotal);
+  const candidateWeight = BigInt(candidateTotal);
+  const denominator = baseWeight * candidateWeight;
+  const lower = BigInt(candidate.confirmedWeight) * baseWeight -
+    BigInt(baseline.maximumWeight) * candidateWeight;
+  const upper = BigInt(candidate.maximumWeight) * baseWeight -
+    BigInt(baseline.confirmedWeight) * candidateWeight;
+  record.minimumDeltaBp = deltaBasisPoints(lower, denominator);
+  record.maximumDeltaBp = deltaBasisPoints(upper, denominator);
+  if (record.maxIncreaseBp === null) {
+    record.outcome = 'inconclusive';
+    record.reason = 'no-shared-operation-budget';
+    return record;
+  }
+  const limit = BigInt(record.maxIncreaseBp) * denominator;
+  record.outcome = lower * 10000n > limit ? 'regression' :
+    upper * 10000n <= limit ? 'within-limit' : 'inconclusive';
+  if (record.outcome === 'inconclusive') record.reason = 'delta-spans-limit';
+  return record;
+}
+
+function compareOperations(base, candidate, baseTotal, candidateTotal) {
+  const blockers = [];
+  const baseMaps = assessmentMaps(base);
+  const candidateMaps = assessmentMaps(candidate);
+  const basePresent = base.operationReview != null;
+  const candidatePresent = candidate.operationReview != null;
+  if (!basePresent && !candidatePresent) {
+    return { blockers: [], outcome: 'no-operation-evidence', comparisons: [], unassigned: null };
+  }
+  if (!basePresent) blockers.push('baseline-has-no-operations-catalog');
+  if (!candidatePresent) blockers.push('candidate-has-no-operations-catalog');
+  const names = new Set([
+    ...baseMaps.reviewed.keys(), ...candidateMaps.reviewed.keys(),
+    ...baseMaps.assessed.keys(), ...candidateMaps.assessed.keys(),
+  ]);
+  const comparisons = [...names].sort()
+    .map(operation => compareOneOperation(operation, base, candidate, baseMaps, candidateMaps,
+      baseTotal, candidateTotal));
+  const outcome = comparisons.some(item => item.outcome === 'regression') ? 'regression' :
+    blockers.length || comparisons.some(item => item.outcome === 'inconclusive') ? 'inconclusive' :
+    'within-limit';
+  return {
+    blockers,
+    outcome,
+    comparisons,
+    unassigned: {
+      baseline: base.operationReview
+        ? { weight: base.operationReview.unassignedWeight, functions: base.operationReview.unassigned }
+        : null,
+      candidate: candidate.operationReview
+        ? { weight: candidate.operationReview.unassignedWeight, functions: candidate.operationReview.unassigned }
+        : null,
+    },
+  };
+}
+
 function phaseComparison(base, candidate) {
   const blockers = phaseBlockers(base, candidate);
   if (blockers.length) {
-    return { phase: base.id, outcome: 'inconclusive', blockers, watch: [] };
+    return { phase: base.id, outcome: 'inconclusive', blockers, watch: [], operations: null };
   }
   const baseTotal = base.observed + base.lost;
   const candidateTotal = candidate.observed + candidate.lost;
@@ -63,7 +199,8 @@ function phaseComparison(base, candidate) {
   if (!watch.length) blockers.push('no-shared-watch-contract');
   const outcome = watch.some(item => item.outcome === 'regression') ? 'regression' :
     blockers.length || watch.some(item => item.outcome === 'inconclusive') ? 'inconclusive' : 'within-limit';
-  return { phase: base.id, outcome, blockers, watch };
+  const operations = compareOperations(base, candidate, baseTotal, candidateTotal);
+  return { phase: base.id, outcome, blockers, watch, operations };
 }
 
 export function compareReleases(base, candidate) {
@@ -80,9 +217,15 @@ export function compareReleases(base, candidate) {
     basePhases.every((phase, index) => phase.id === candidatePhases[index].id);
   if (!sameSchedule) blockers.push('different-phase-order');
   const releases = { baseline: base.header.release, candidate: candidate.header.release };
-  if (blockers.length) return { releases, outcome: 'incomparable', blockers, phases: [] };
+  if (blockers.length) return { releases, outcome: 'incomparable', blockers, phases: [], operationsOutcome: null };
   const phases = basePhases.map((phase, index) => phaseComparison(phase, candidatePhases[index]));
   const outcome = phases.some(phase => phase.outcome === 'regression') ? 'regression' :
     phases.some(phase => phase.outcome === 'inconclusive') ? 'inconclusive' : 'within-limit';
-  return { releases, outcome, blockers, phases };
+  const operationPhases = phases.map(phase => phase.operations).filter(Boolean);
+  const operationsOutcome = operationPhases.every(section => section.outcome === 'no-operation-evidence')
+    ? 'no-operation-evidence'
+    : operationPhases.some(section => section.outcome === 'regression') ? 'regression'
+      : operationPhases.some(section => section.outcome === 'inconclusive') ? 'inconclusive'
+        : 'within-limit';
+  return { releases, outcome, blockers, phases, operationsOutcome };
 }

@@ -21,8 +21,12 @@ export function readPolicy(bytes) {
     'INVALID_POLICY', 'policy requires one to 32 phase rules');
   const ids = new Set();
   for (const rule of policy.phases) {
-    fields(rule, ['phase', 'minObserved', 'maxLostBp', 'maxUnknownBp', 'minCompleteStackBp', 'watch'],
-      'phase rule');
+    const required = ['phase', 'minObserved', 'maxLostBp', 'maxUnknownBp', 'minCompleteStackBp', 'watch'];
+    const allowed = [...required, 'operations'];
+    const unknown = Object.keys(rule).filter(key => !allowed.includes(key));
+    const missing = required.filter(key => !Object.hasOwn(rule, key));
+    requireEvidence(!unknown.length && !missing.length, 'INVALID_POLICY',
+      `phase rule has unexpected fields [${unknown}] or missing fields [${missing}]`);
     identifier(rule.phase, 'phase rule id');
     requireEvidence(!ids.has(rule.phase), 'INVALID_POLICY', `duplicate phase rule ${rule.phase}`);
     ids.add(rule.phase);
@@ -41,8 +45,28 @@ export function readPolicy(bytes) {
       basisPoints(contract.maxShareBp, 'maxShareBp');
       basisPoints(contract.maxIncreaseBp, 'maxIncreaseBp');
     }
+    readOperationContracts(rule, names);
   }
   return policy;
+}
+
+function readOperationContracts(rule, usedNames) {
+  if (rule.operations === undefined) {
+    rule.operations = [];
+    return;
+  }
+  requireEvidence(Array.isArray(rule.operations) && rule.operations.length <= MAX_WATCHED,
+    'INVALID_POLICY', `at most ${MAX_WATCHED} operation budgets are allowed in a phase`);
+  const names = new Set();
+  for (const contract of rule.operations) {
+    fields(contract, ['operation', 'maxShareBp', 'maxIncreaseBp'], 'operation budget');
+    identifier(contract.operation, 'budgeted operation');
+    requireEvidence(!names.has(contract.operation), 'INVALID_POLICY',
+      `duplicate operation budget ${contract.operation}`);
+    names.add(contract.operation);
+    basisPoints(contract.maxShareBp, 'maxShareBp');
+    basisPoints(contract.maxIncreaseBp, 'maxIncreaseBp');
+  }
 }
 
 function above(numerator, denominator, cap) {
@@ -79,6 +103,72 @@ function assessWatch(watch, phase) {
   };
 }
 
+// The logical-operation review is deliberately independent of the function
+// watch above: neither outcome feeds the other, and the phase verdict is still
+// driven solely by the original function-based contracts.
+function assessOperations(rule, phase) {
+  const review = phase.operationReview;
+  const total = phase.observed + phase.lost;
+  const contracts = new Map((rule.operations ?? []).map(contract => [contract.operation, contract]));
+  const reviewed = new Map();
+  const entries = [];
+  if (review != null) {
+    for (const item of review.operations) {
+      reviewed.set(item.operation, item);
+      const contract = contracts.get(item.operation);
+      let outcome = 'no-budget';
+      let maxShareBp = null;
+      if (contract) {
+        maxShareBp = contract.maxShareBp;
+        if (above(item.maximumWeight, total, contract.maxShareBp)) {
+          outcome = above(item.confirmedWeight, total, contract.maxShareBp)
+            ? 'exceeds-limit' : 'uncertain';
+        } else {
+          outcome = 'within-limit';
+        }
+      }
+      entries.push(assessedEntry(item, contract, total, outcome, maxShareBp));
+    }
+  }
+  for (const contract of rule.operations ?? []) {
+    if (reviewed.has(contract.operation)) continue;
+    const confirmed = 0;
+    const maximum = review == null ? null : confirmed + review.unknownWeight;
+    let outcome = 'unobserved';
+    if (review == null) outcome = 'no-operations-evidence';
+    else if (!total) outcome = 'no-evidence';
+    else if (above(maximum, total, contract.maxShareBp)) outcome = 'uncertain';
+    entries.push({
+      operation: contract.operation,
+      maxShareBp: contract.maxShareBp,
+      maxIncreaseBp: contract.maxIncreaseBp,
+      confirmedWeight: confirmed,
+      maximumWeight: maximum,
+      minimumShareBp: total ? 0 : null,
+      maximumShareBp: maximum === null ? null : rateBasisPoints(maximum, total),
+      definitionScope: [],
+      contributions: [],
+      outcome,
+    });
+  }
+  return entries.sort((a, b) => orderedText(a.operation, b.operation));
+}
+
+function assessedEntry(item, contract, total, outcome, maxShareBp) {
+  return {
+    operation: item.operation,
+    maxShareBp,
+    maxIncreaseBp: contract?.maxIncreaseBp ?? null,
+    confirmedWeight: item.confirmedWeight,
+    maximumWeight: item.maximumWeight,
+    minimumShareBp: total ? rateBasisPoints(item.confirmedWeight, total) : null,
+    maximumShareBp: total ? rateBasisPoints(item.maximumWeight, total) : null,
+    definitionScope: item.definitionScope,
+    contributions: item.contributions,
+    outcome,
+  };
+}
+
 function evaluatePhase(phase, rule) {
   const { observed, lost, resolved, completeStacks } = phase;
   const total = observed + lost;
@@ -98,6 +188,7 @@ function evaluatePhase(phase, rule) {
   if (!canJudge) outcome = 'hold';
   else if (violation) outcome = 'fail';
   else if (uncertain) outcome = 'hold';
+  const operationAssessment = assessOperations(rule, phase);
   return {
     ...phase,
     outcome,
@@ -108,6 +199,7 @@ function evaluatePhase(phase, rule) {
       completeStackBp: rateBasisPoints(completeStacks, observed),
     },
     watch: watch.sort((a, b) => orderedText(a.symbol, b.symbol)),
+    operationAssessment: operationAssessment ?? [],
   };
 }
 

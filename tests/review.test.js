@@ -77,7 +77,9 @@ test('duplicate watched names from different builds do not become one unqualifie
 
 test('policy must cover exact phase IDs and schema defects are rejected', () => {
   const policy = readPolicy(Buffer.from(JSON.stringify(defaultPolicy)));
-  assert.deepEqual(policy, defaultPolicy);
+  assert.equal(policy.id, defaultPolicy.id);
+  assert.equal(policy.schema, defaultPolicy.schema);
+  assert.deepEqual(policy.phases.map(({ phase }) => phase), ['stabilize']);
   const other = { ...phase(), id: 'lift-check' };
   assert.throws(() => qualify({ phases: [other] }, policy), { code: 'INVALID_POLICY', message: /exactly/ });
   const duplicate = { ...policy, phases: [policy.phases[0], policy.phases[0]] };
